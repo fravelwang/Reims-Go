@@ -36,27 +36,27 @@ func Inspect(dataRoot string) Report {
 	physical := linuxPhysicalCores()
 
 	report := Report{
-		OS:                  runtime.GOOS,
-		Arch:                runtime.GOARCH,
-		LogicalCPUs:         runtime.NumCPU(),
-		PhysicalCores:       physical,
-		CPUTopology:         DefaultCPUTopology(runtime.NumCPU()),
-		DataRoot:            dataRoot,
-		Timezone:            DetectHostTimezone(),
-		DeepBackingChains:   InspectVMDiskChains(dataRoot),
-		WHPX:                linuxHypervisorState(),
-		Displays:            displays,
-		PrimaryDisplay:      primary,
+		OS:                    runtime.GOOS,
+		Arch:                  runtime.GOARCH,
+		LogicalCPUs:           runtime.NumCPU(),
+		PhysicalCores:         physical,
+		CPUTopology:           DefaultCPUTopology(runtime.NumCPU()),
+		DataRoot:              dataRoot,
+		Timezone:              DetectHostTimezone(),
+		DeepBackingChains:     InspectVMDiskChains(dataRoot),
+		WHPX:                  linuxHypervisorState(),
+		Displays:              displays,
+		PrimaryDisplay:        primary,
 		RecommendedResolution: rec,
-		DisplayPresets:      presets,
-		ProcessorScheduling: probeProcessorScheduling(),
-		Audio:               cachedAudioProbe(),
-		TotalRAMGB:          totalGB,
-		AvailRAMGB:          availGB,
-		MemoryLoadPct:       usedPct,
-		MemoryUsageKnown:    memKnown,
-		CommitAvailGB:       availGB,
-		CommitLimitGB:       totalGB,
+		DisplayPresets:        presets,
+		ProcessorScheduling:   probeProcessorScheduling(),
+		Audio:                 cachedAudioProbe(),
+		TotalRAMGB:            totalGB,
+		AvailRAMGB:            availGB,
+		MemoryLoadPct:         usedPct,
+		MemoryUsageKnown:      memKnown,
+		CommitAvailGB:         availGB,
+		CommitLimitGB:         totalGB,
 	}
 
 	if free, ok := FreeDiskBytesAt(dataRoot); ok {
@@ -375,22 +375,39 @@ func systemUptime() (time.Duration, bool) {
 	return time.Duration(secs * float64(time.Second)), true
 }
 
+// procStatFields splits /proc/<pid>/stat without assuming the command name is
+// free of spaces: field 2 is wrapped in parentheses and may itself contain
+// spaces and parentheses, so everything after the LAST ')' is field-aligned.
+// The returned slice starts at field 3 (state), so field N lives at fields[N-3].
+func procStatFields(raw string) ([]string, error) {
+	end := strings.LastIndexByte(raw, ')')
+	if end < 0 {
+		return nil, fmt.Errorf("malformed /proc/<pid>/stat: no command name terminator")
+	}
+	fields := strings.Fields(raw[end+1:])
+	if len(fields) < 22 {
+		return nil, fmt.Errorf("malformed /proc/<pid>/stat: only %d fields after command name", len(fields))
+	}
+	return fields, nil
+}
+
 // SampleProcessStats reads /proc/<pid> for a running VM's CPU and RSS.
-// /proc/<pid>/stat field 22 is starttime in clock ticks since boot, not since
-// the process started, so the system uptime has to be subtracted.
+// /proc/<pid>/stat field 22 is starttime in clock ticks since boot, so the
+// system uptime has to be subtracted to recover the real creation time.
 func SampleProcessStats(pid int) (ProcessSample, error) {
 	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return ProcessSample{}, err
 	}
-	fields := strings.Fields(string(stat))
-	if len(fields) < 24 {
-		return ProcessSample{}, fmt.Errorf("unexpected /proc/%d/stat", pid)
+	// fields[0] is field 3 (state); utime=14, stime=15, starttime=22, rss=24.
+	fields, err := procStatFields(string(stat))
+	if err != nil {
+		return ProcessSample{}, err
 	}
-	utime, _ := strconv.ParseUint(fields[13], 10, 64)
-	stime, _ := strconv.ParseUint(fields[14], 10, 64)
-	rssPages, _ := strconv.ParseUint(fields[23], 10, 64)
-	startTicks, _ := strconv.ParseUint(fields[21], 10, 64)
+	utime, _ := strconv.ParseUint(fields[11], 10, 64)
+	stime, _ := strconv.ParseUint(fields[12], 10, 64)
+	startTicks, _ := strconv.ParseUint(fields[19], 10, 64)
+	rssPages, _ := strconv.ParseUint(fields[21], 10, 64)
 	hz := clockTicksPerSecond()
 
 	now := time.Now()
@@ -404,7 +421,7 @@ func SampleProcessStats(pid int) (ProcessSample, error) {
 	}
 	return ProcessSample{
 		PID:         pid,
-		CPUDuration: time.Duration((utime + stime) * 1000 / uint64(hz)) * time.Millisecond,
+		CPUDuration: time.Duration((utime+stime)*1000/uint64(hz)) * time.Millisecond,
 		SampledAt:   now,
 		WorkingSet:  rssPages * uint64(os.Getpagesize()),
 		CreatedAt:   created,
@@ -432,12 +449,21 @@ type Drive struct {
 
 // ListDrives lists the real filesystems a data folder could live on, read from
 // /proc/self/mounts rather than hardcoded mount points.
+//
+// btrfs exposes each subvolume as its own mount with the same backing device and
+// the same free space, so entries are deduplicated per device (keeping the mount
+// closest to the filesystem root) and the system drive is identified by device
+// number, not by prefix matching a path.
 func ListDrives() []Drive {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
-	var drives []Drive
+
+	type candidate struct {
+		device, mount, fstype string
+	}
+	var candidates []candidate
 	seen := map[string]struct{}{}
 
 	if f, err := os.Open("/proc/self/mounts"); err == nil {
@@ -455,27 +481,70 @@ func ListDrives() []Drive {
 				continue
 			}
 			seen[device] = struct{}{}
-			free, ok := FreeGB(mount)
-			if !ok {
-				continue
-			}
-			drives = append(drives, Drive{Root: mount, FreeGB: free, External: blockIsRemovable(device)})
+			candidates = append(candidates, candidate{device: device, mount: mount, fstype: fstype})
 		}
 		f.Close()
 	}
 
+	drives := make([]Drive, 0, len(candidates))
+	devs := make([]uint64, 0, len(candidates))
+	for _, c := range candidates {
+		free, ok := FreeGB(c.mount)
+		if !ok {
+			continue
+		}
+		drives = append(drives, Drive{
+			Root:     c.mount,
+			FreeGB:   free,
+			External: blockIsRemovable(c.device),
+		})
+		devs = append(devs, statDevice(c.mount))
+	}
+
 	if len(drives) == 0 {
 		free, _ := FreeGB(home)
-		drives = []Drive{{Root: home, FreeGB: free, System: true}}
+		return []Drive{{Root: home, FreeGB: free, System: true}}
 	}
-	// The filesystem holding the home directory is the system drive.
+
+	// The drive holding the home directory is the system drive. Compare device
+	// numbers so a separate /home (or a btrfs subvolume) is ranked correctly.
+	homeDev := statDevice(home)
+	best := -1
 	for i := range drives {
-		if strings.HasPrefix(home, drives[i].Root) && (drives[i].Root == "/" || len(drives[i].Root) > 1) {
-			drives[i].System = true
-			break
+		if devs[i] != homeDev || homeDev == 0 {
+			continue
+		}
+		if best < 0 || len(drives[i].Root) > len(drives[best].Root) {
+			best = i
 		}
 	}
+	if best < 0 {
+		best = 0
+	}
+	drives[best].System = true
 	return drives
+}
+
+// statDevice returns the device number backing path, or 0 when unavailable.
+func statDevice(path string) uint64 {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return 0
+	}
+	return uint64(st.Dev)
+}
+
+// pathWithin reports whether path lives on the filesystem mounted at root,
+// comparing whole path components instead of raw string prefixes.
+func pathWithin(path, root string) bool {
+	if root == "" {
+		return false
+	}
+	if root == "/" {
+		return strings.HasPrefix(path, "/")
+	}
+	root = strings.TrimSuffix(root, "/")
+	return path == root || strings.HasPrefix(path, root+"/")
 }
 
 // isRealFilesystem skips pseudo filesystems that cannot hold a data folder.
@@ -492,7 +561,16 @@ func isRealFilesystem(fstype string) bool {
 // USB hard drives usually report removable=0, so the sysfs path is checked too.
 func blockIsRemovable(device string) bool {
 	name := filepath.Base(device)
-	if b, err := os.ReadFile(filepath.Join("/sys/class/block", name, "removable")); err == nil {
+	dir := filepath.Join("/sys/class/block", name)
+	// Partitions (they carry a "partition" attribute) do not expose removable
+	// themselves; the attribute lives on the parent disk.
+	if _, err := os.Stat(filepath.Join(dir, "partition")); err == nil {
+		if link, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = filepath.Dir(link)
+			name = filepath.Base(dir)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "removable")); err == nil {
 		if strings.TrimSpace(string(b)) == "1" {
 			return true
 		}
